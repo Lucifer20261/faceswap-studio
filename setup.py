@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-FaceSwap Studio - one-shot project writer.
+FaceSwap Studio - one-shot project writer (regenerated, all fixes baked in).
 
-    python3 setup.py             # write all source files, pin JDK, make wrapper
-    python3 setup.py --full      # the above + Android SDK + model download/export
+    python3 setup.py            # JDK 17 + Android SDK + wrapper + all source files
+    python3 setup.py --models   # the above, plus model download and GFPGAN export
 
 Then:
     ./gradlew :app:assembleDebug
 """
-import sys, os, glob, subprocess
+import sys, os, glob, subprocess, shutil
 from pathlib import Path
 
 FILES = {}
@@ -1242,7 +1242,8 @@ import java.util.concurrent.CountDownLatch
 /**
  * Stream-copies the source audio into the muxer without re-encoding.
  * The thread is created in start() and blocks on a gate until the muxer has
- * started, so track order and start timing are deterministic.
+ * started, so track order and start timing are deterministic. prepare() is
+ * idempotent: the format is read once and cached.
  */
 class AudioCopier(
     private val ctx: Context,
@@ -1250,19 +1251,22 @@ class AudioCopier(
     private val track: Int
 ) {
     private var extractor: MediaExtractor? = null
+    private var prepared: MediaFormat? = null
     private lateinit var format: MediaFormat
     private val gate = CountDownLatch(1)
     private var worker: Thread? = null
     var failure: Throwable? = null
         private set
 
-    /** Opens the extractor and reads the format. Call before muxer.start(). */
+    /** Opens the extractor once and caches the format. Safe to call repeatedly. */
     fun prepare(): MediaFormat {
+        prepared?.let { return it }
         val e = MediaExtractor()
         e.setDataSource(ctx, uri, null)
         e.selectTrack(track)
         format = e.getTrackFormat(track)
         extractor = e
+        prepared = format
         return format
     }
 
@@ -1297,6 +1301,7 @@ class AudioCopier(
     fun close() {
         runCatching { extractor?.release() }
         extractor = null
+        prepared = null
     }
 }
 """
@@ -1545,7 +1550,7 @@ class VideoRenderer(
             scope.ensureActive()
             val idx = encoder.dequeueInputBuffer(10_000)
             if (idx < 0) {
-                if (++attempts > 200) Logx.e("encoder starved")
+                if (++attempts > 200) throw IllegalStateException("encoder starved")
                 continue
             }
             val img = encoder.getInputImage(idx)
@@ -2036,25 +2041,57 @@ print("exported")
 """
 
 
+def die(msg):
+    print()
+    print("FATAL: " + msg)
+    sys.exit(1)
+
+
 def w(path, text):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text, encoding="utf-8", newline="\n")
 
 
+def find_or_install_jdk():
+    for cand in sorted(glob.glob("/usr/lib/jvm/java-17-openjdk-*")) + [str(Path.home() / "jdk17")]:
+        if (Path(cand) / "bin" / "java").exists():
+            return cand
+    print("JDK 17 absent, fetching from Adoptium")
+    tgz = "/tmp/jdk17.tar.gz"
+    r = subprocess.run(["curl", "-sSL", "-o", tgz,
+        "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse"])
+    if r.returncode != 0 or not Path(tgz).exists() or Path(tgz).stat().st_size < 1_000_000:
+        die("JDK download failed; run: sudo apt-get install -y openjdk-17-jdk")
+    tmp = Path.home() / "jdk17tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "-xzf", tgz, "-C", str(tmp)], check=True)
+    inner = sorted(p for p in tmp.iterdir() if p.is_dir() and p.name.startswith("jdk-17"))
+    if not inner:
+        die("unexpected JDK archive layout")
+    target = Path.home() / "jdk17"
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.move(str(inner[0]), str(target))
+    return str(target)
+
+
 def pin_jdk():
-    cands = sorted(glob.glob("/usr/lib/jvm/java-17-openjdk-*"))
-    if not cands:
-        print("!! JDK 17 missing. Run: sudo apt-get install -y openjdk-17-jdk")
-        return
-    jdk = cands[0]
+    jdk = find_or_install_jdk()
+    v = subprocess.run([jdk + "/bin/java", "-version"], capture_output=True, text=True)
+    out = (v.stdout or "") + (v.stderr or "")
+    if '"17.' not in out:
+        die("JDK at %s is not 17:\n%s" % (jdk, out.strip()))
+    Path("/usr/lib/jvm").mkdir(parents=True, exist_ok=True)
+    link = Path("/usr/lib/jvm/java-17-openjdk-amd64")
+    subprocess.run(["sudo", "ln", "-sfn", jdk, str(link)], check=False)
     gp = Path("gradle.properties")
     lines = [l for l in gp.read_text().splitlines() if not l.startswith("org.gradle.java.home")]
     lines.append("org.gradle.java.home=" + jdk)
     gp.write_text("\n".join(lines) + "\n", newline="\n")
     os.environ["JAVA_HOME"] = jdk
     os.environ["PATH"] = jdk + "/bin:" + os.environ.get("PATH", "")
-    print("pinned JDK:", jdk)
+    print("JDK 17 pinned:", jdk)
 
 
 def make_wrapper():
@@ -2073,30 +2110,33 @@ def make_wrapper():
     print("wrapper generated")
 
 
-def local_props():
-    Path("local.properties").write_text("sdk.dir=" + str(Path.home() / "android-sdk") + "\n",
-                                        newline="\n")
-    print("local.properties written")
-
-
 def ensure_sdk():
     home = Path.home() / "android-sdk"
-    if (home / "platforms" / "android-34").exists():
+    if (home / "platforms" / "android-34").exists() and (home / "build-tools" / "34.0.0").exists():
         print("SDK already installed")
-        return
+        return str(home)
     ct = home / "cmdline-tools"
     ct.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["bash", "-lc",
-        'cd "$HOME/android-sdk/cmdline-tools" && curl -sSLo cl.zip '
-        'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip'
-        ' && unzip -q cl.zip && mv cmdline-tools latest && rm cl.zip'], check=True)
+    if not (ct / "latest" / "bin" / "sdkmanager").exists():
+        subprocess.run(["bash", "-lc",
+            'cd "$HOME/android-sdk/cmdline-tools" && curl -sSLo cl.zip '
+            'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip'
+            ' && unzip -q cl.zip && mv cmdline-tools latest && rm cl.zip'], check=True)
     env = dict(os.environ)
     env["ANDROID_HOME"] = str(home)
     env["PATH"] = str(ct / "latest" / "bin") + ":" + env.get("PATH", "")
     subprocess.run(["bash", "-lc", "yes | sdkmanager --licenses >/dev/null"], env=env)
-    subprocess.run(["sdkmanager", "platforms;android-34", "build-tools;34.0.0", "platform-tools"],
-                   env=env, check=True)
-    print("SDK installed")
+    r = subprocess.run(["sdkmanager", "platforms;android-34", "build-tools;34.0.0", "platform-tools"],
+                       env=env)
+    if r.returncode != 0 or not (home / "platforms" / "android-34").exists():
+        die("SDK install failed")
+    print("SDK installed at", home)
+    return str(home)
+
+
+def local_props(sdk):
+    Path("local.properties").write_text("sdk.dir=" + sdk + "\n", newline="\n")
+    print("local.properties ->", sdk)
 
 
 def fetch_models():
@@ -2115,13 +2155,28 @@ def verify():
     need = ["settings.gradle.kts", "build.gradle.kts", "gradle.properties", ".gitignore",
             "app/build.gradle.kts", "app/proguard-rules.pro",
             "app/src/main/AndroidManifest.xml", "app/src/main/res/values/themes.xml",
-            "tools/download_models.py", "tools/export_gfpgan.py"]
+            "tools/download_models.py", "tools/export_gfpgan.py",
+            "gradlew", "gradle/wrapper/gradle-wrapper.jar"]
     bad = 0
     for f in need:
-        if Path(f).is_file() and Path(f).stat().st_size > 0:
+        p = Path(f)
+        if p.is_file() and p.stat().st_size > 0:
             print("OK  ", f)
         else:
             print("MISS", f); bad += 1
+    man = Path("app/src/main/AndroidManifest.xml").read_text()
+    if "dataSync" not in man:
+        print("MISS dataSync in manifest"); bad += 1
+    if "mediaProcessing" in man:
+        print("STALE mediaProcessing in manifest"); bad += 1
+    if "FOREGROUND_SERVICE_DATA_SYNC" not in man:
+        print("MISS DATA_SYNC permission"); bad += 1
+    svc = Path("app/src/main/java/ai/venice/faceswap/service/RenderService.kt").read_text()
+    if "FOREGROUND_SERVICE_TYPE_DATA_SYNC" not in svc:
+        print("MISS DATA_SYNC service constant"); bad += 1
+    ac = Path("app/src/main/java/ai/venice/faceswap/pipeline/AudioCopier.kt").read_text()
+    if "prepared?.let { return it }" not in ac:
+        print("MISS idempotent prepare()"); bad += 1
     kt = len(list(Path("app/src/main/java").rglob("*.kt")))
     models = len([p for p in Path("app/src/main/assets/models").glob("*")
                   if p.suffix in (".onnx", ".task")])
@@ -2140,19 +2195,21 @@ def main():
     print("files written")
     pin_jdk()
     make_wrapper()
-    local_props()
-    if "--full" in sys.argv:
-        ensure_sdk()
+    sdk = ensure_sdk()
+    local_props(sdk)
+    if "--models" in sys.argv or "--full" in sys.argv:
         fetch_models()
     bad = verify()
     print()
     if bad:
-        print("INCOMPLETE - fix the MISS/short counts above.")
-        if "--full" not in sys.argv:
-            print("Models are only fetched with: python3 setup.py --full")
-    else:
-        print("ALL CHECKS PASSED. Build with:")
-        print("  ./gradlew --stop && ./gradlew :app:assembleDebug")
+        print("INCOMPLETE - fix the MISS/STALE/short counts above.")
+        if "--models" not in sys.argv:
+            print("Models need: python3 setup.py --models")
+        sys.exit(1)
+    print("ALL CHECKS PASSED. Build with:")
+    print("  export ANDROID_HOME=$HOME/android-sdk")
+    print("  export JAVA_HOME=$HOME/jdk17")
+    print("  ./gradlew --stop && ./gradlew :app:assembleDebug")
     print("APK: app/build/outputs/apk/debug/app-debug.apk")
 
 
