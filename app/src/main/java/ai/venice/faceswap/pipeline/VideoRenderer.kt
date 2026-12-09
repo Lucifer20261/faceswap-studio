@@ -88,7 +88,7 @@ class VideoRenderer(
         val frameDurUs = 1_000_000L / srcFps.coerceAtLeast(1)
         val totalFrames = if (durationUs > 0) durationUs / frameDurUs else 0L
 
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val muxer = MediaMuxer(outPath.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         val muxLock = Object()
         var muxVideoTrack = -1
         var muxStarted = false
@@ -197,36 +197,36 @@ class VideoRenderer(
             if (eIdx >= 0) {
                 val buf = encoder.getOutputBuffer(eIdx)!!
                 val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                if (info.size > 0 || isConfig) {
-                    synchronized(muxLock) {
-                        if (!muxStarted) {
-                            muxVideoTrack = muxer.addTrack(encoder.outputFormat)
-                            val audioMuxTrack = audioCopier?.let { muxer.addTrack(it.prepare()) }
-                            muxer.start()
-                            muxStarted = true
-                            if (audioCopier != null && audioMuxTrack != null)
-                                audioCopier.start(muxer, audioMuxTrack, muxLock)
-                            audioCopier?.release()
-                        }
-                        if (!isConfig && info.size > 0 && muxVideoTrack >= 0) {
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            muxer.writeSampleData(muxVideoTrack, buf, info)
-                        }
+            if (info.size > 0 || isConfig) {
+                synchronized(muxLock) {
+                    if (!muxStarted) {
+                        muxVideoTrack = muxer.addTrack(encoder.outputFormat)
+                        val audioMuxTrack = audioCopier?.let { muxer.addTrack(it.prepare()) }
+                        muxer.start()
+                        muxStarted = true
+                        if (audioCopier != null && audioMuxTrack != null)
+                            audioCopier.start(muxer, audioMuxTrack, muxLock)
+                        audioCopier?.release()
+                    }
+                    if (!isConfig && info.size > 0 && muxVideoTrack >= 0) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
+                        muxer.writeSampleData(muxVideoTrack, buf, info)
                     }
                 }
-                encoder.releaseOutputBuffer(eIdx, false)
+            }
+            encoder.releaseOutputBuffer(eIdx, false)
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
             }
         }
 
-        runCatching { decoder.stop(); decoder.release() }
-        runCatching { encoder.stop(); encoder.release() }
-        audioCopier?.join()
-        audioCopier?.close()
-        runCatching { muxer.stop(); muxer.close() }
-        extractor.release()
-        checkpoint.clear()
+    runCatching { decoder.stop(); decoder.release() }
+    runCatching { encoder.stop(); encoder.release() }
+    audioCopier?.join()
+    audioCopier?.close()
+    runCatching { (muxer as? java.lang.AutoCloseable)?.close() }
+    extractor.release()
+    checkpoint.clear()
         onProgress(RenderProgress(frameIndex, totalFrames, measuredFps, 0, swappedCount.toInt()))
         return outFile
     }
@@ -242,7 +242,7 @@ class VideoRenderer(
             scope.ensureActive()
             val idx = encoder.dequeueInputBuffer(10_000)
             if (idx < 0) {
-                if (++attempts > 200) Logx.e("encoder starved")
+                if (++attempts > 200) throw IllegalStateException("encoder starved")
                 continue
             }
             val img = encoder.getInputImage(idx)

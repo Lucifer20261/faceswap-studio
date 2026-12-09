@@ -83,7 +83,7 @@ class RenderService : Service() {
             }
 
             val renderer = VideoRenderer(this@RenderService, this, pool, req,
-                Checkpoint(this@RenderService, videoUri.hashCode().toString()))
+                Checkpoint(this@RenderService, videoUri.toString()))
             try {
                 val done = renderer.render(out) { p -> publishProgress(p) }
                 val published = publishToGallery(done)

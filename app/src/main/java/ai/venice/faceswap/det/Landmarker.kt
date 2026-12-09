@@ -14,7 +14,10 @@ class Landmarker(ctx: Context) {
     private val landmarker: FaceLandmarker
 
     init {
-        val base = BaseOptions.builder().setModelAssetPath(Models.LANDMARKER).build()
+        // MediaPipe resolves asset paths against the assets root, not assets/models.
+        val base = BaseOptions.builder()
+            .setModelAssetPath("models/" + Models.LANDMARKER)
+            .build()
         landmarker = FaceLandmarker.createFromOptions(ctx,
             FaceLandmarker.FaceLandmarkerOptions.builder()
                 .setBaseOptions(base)

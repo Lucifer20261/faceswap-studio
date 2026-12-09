@@ -13,6 +13,13 @@ from pathlib import Path
 
 FILES = {}
 
+SHIM = """Compatibility shim.
+
+torchvision removed torchvision.transforms.functional_tensor in 0.17, but
+basicsr 1.4.2 imports from it at module import time. Re-export the modern
+functional surfaces under the old module name so those imports resolve.
+"""
+
 FILES["settings.gradle.kts"] = """pluginManagement {
     repositories { google(); mavenCentral(); gradlePluginPortal() }
 }
@@ -348,36 +355,54 @@ import kotlin.math.sqrt
 data class Detection(val box: RectF, val kps: FloatArray, val score: Float)
 
 /**
- * SCRFD-10G. Output tensors are classified by channel count:
- * 2 = scores, 8 = box deltas, 10 = keypoint deltas.
+ * SCRFD-10G. The nine outputs arrive as (score, bbox, kps) triples in stride
+ * order, so the triple position is authoritative and the channel count is only
+ * a fallback check. Two anchors share every grid location, which means an
+ * anchor index maps to a location by division, not by modulo.
  */
 class Scrfd(ctx: Context, private val inputSize: Int = 640,
             private val scoreThresh: Float = 0.5f, private val nmsThresh: Float = 0.4f) {
 
     private val runner = OrtRunner.load(ctx, Models.DETECTOR, threads = 4)
     private val strides = IntArray(3)
-    private val scoreIdx = IntArray(3)
-    private val bboxIdx = IntArray(3)
-    private val kpsIdx = IntArray(3)
+    private val grids = IntArray(3)
+    private val perLoc = IntArray(3) { 1 }
+    private val scoreIdx = IntArray(3) { -1 }
+    private val bboxIdx = IntArray(3) { -1 }
+    private val kpsIdx = IntArray(3) { -1 }
     private val anchorCount = IntArray(3)
 
     init {
         val shapes = runner.outputNames.map { runner.outputShape(it) }
+        for ((idx, sh) in shapes.withIndex())
+            Logx.d("SCRFD out[" + idx + "] shape=" + (sh?.contentToString() ?: "null"))
         for (i in 0 until 3) {
-            val ch = shapes.mapNotNull { it?.getOrNull(1) }
-            if (ch.size < 3) break
-            scoreIdx[i] = shapes.indexOfFirst { it?.getOrNull(1) == 2L }
-            bboxIdx[i] = shapes.indexOfFirst { it?.getOrNull(1) == 8L }
-            kpsIdx[i] = shapes.indexOfFirst { it?.getOrNull(1) == 10L }
+            scoreIdx[i] = pick(shapes, 2L, i * 3)
+            bboxIdx[i] = pick(shapes, 8L, i * 3)
+            kpsIdx[i] = pick(shapes, 10L, i * 3)
+            if (scoreIdx[i] < 0 || bboxIdx[i] < 0 || kpsIdx[i] < 0) continue
             val n = shapes[scoreIdx[i]]?.getOrNull(0) ?: 0L
+            if (n <= 0L) continue
             anchorCount[i] = n.toInt()
-            val grid = sqrt((n / 2.0))
-            strides[i] = (inputSize / grid).toInt()
+            val g = sqrt(n / 2.0).toInt().coerceAtLeast(1)
+            grids[i] = g
+            perLoc[i] = (n / (g.toLong() * g)).toInt().coerceAtLeast(1)
+            strides[i] = (inputSize / g).coerceAtLeast(1)
         }
-        Logx.d("SCRFD strides=" + strides.contentToString() + " anchors=" + anchorCount.contentToString())
+        Logx.d("SCRFD strides=" + strides.contentToString() +
+            " grids=" + grids.contentToString() +
+            " perLoc=" + perLoc.contentToString())
+    }
+
+    /** Prefer the positional slot of the triple, fall back to any tensor with that channel count. */
+    private fun pick(shapes: List<LongArray?>, channel: Long, base: Int): Int {
+        val end = minOf(base + 3, shapes.size)
+        for (k in base until end) if (shapes[k]?.getOrNull(1) == channel) return k
+        return shapes.indexOfFirst { it?.getOrNull(1) == channel }
     }
 
     fun detect(src: Bitmap): List<Detection> {
+        if (src.width < 8 || src.height < 8) return emptyList()
         val scale = min(inputSize.toFloat() / src.width, inputSize.toFloat() / src.height)
         val nw = (src.width * scale).toInt().coerceAtLeast(1)
         val nh = (src.height * scale).toInt().coerceAtLeast(1)
@@ -408,17 +433,22 @@ class Scrfd(ctx: Context, private val inputSize: Int = 640,
         runner.tensor(chw, longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())).use { input ->
             runner.run(mapOf(runner.inputNames[0] to input)).use { out ->
                 for (s in 0 until 3) {
+                    if (scoreIdx[s] < 0 || bboxIdx[s] < 0 || kpsIdx[s] < 0) continue
                     val stride = strides[s]
-                    if (stride == 0) continue
+                    if (stride <= 0) continue
+                    val grid = grids[s]
+                    val ap = perLoc[s]
                     val scores = (out.get(scoreIdx[s]).value as Array<*>)[0] as FloatArray
                     val bbox = (out.get(bboxIdx[s]).value as Array<*>)[0] as FloatArray
                     val kps = (out.get(kpsIdx[s]).value as Array<*>)[0] as FloatArray
-                    val cols = anchorCount[s] / 2
+                    if (scores.size < anchorCount[s]) continue
+                    if (bbox.size < anchorCount[s] * 4 || kps.size < anchorCount[s] * 10) continue
                     for (a in 0 until anchorCount[s]) {
                         val sc = scores[a]
                         if (sc < scoreThresh) continue
-                        val ax = ((a % cols) * stride).toFloat()
-                        val ay = ((a / cols) * stride).toFloat()
+                        val loc = a / ap
+                        val ax = ((loc % grid) * stride).toFloat()
+                        val ay = ((loc / grid) * stride).toFloat()
                         val x1 = (ax - bbox[a * 4] * stride - padX) / scale
                         val y1 = (ay - bbox[a * 4 + 1] * stride - padY) / scale
                         val x2 = (ax + bbox[a * 4 + 2] * stride - padX) / scale
@@ -461,8 +491,7 @@ class Scrfd(ctx: Context, private val inputSize: Int = 640,
     }
 
     fun close() = runner.close()
-}
-"""
+}"""
 
 FILES["app/src/main/java/ai/venice/faceswap/det/Landmarker.kt"] = """package ai.venice.faceswap.det
 
@@ -480,7 +509,10 @@ class Landmarker(ctx: Context) {
     private val landmarker: FaceLandmarker
 
     init {
-        val base = BaseOptions.builder().setModelAssetPath(Models.LANDMARKER).build()
+        // MediaPipe resolves asset paths against the assets root, not assets/models.
+        val base = BaseOptions.builder()
+            .setModelAssetPath("models/" + Models.LANDMARKER)
+            .build()
         landmarker = FaceLandmarker.createFromOptions(ctx,
             FaceLandmarker.FaceLandmarkerOptions.builder()
                 .setBaseOptions(base)
@@ -504,8 +536,7 @@ class Landmarker(ctx: Context) {
     }
 
     fun close() = landmarker.close()
-}
-"""
+}"""
 
 FILES["app/src/main/java/ai/venice/faceswap/id/ArcFace.kt"] = """package ai.venice.faceswap.id
 
@@ -1203,11 +1234,16 @@ FILES["app/src/main/java/ai/venice/faceswap/pipeline/Checkpoint.kt"] = """packag
 import android.content.Context
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 
 /** Survives process death so a long render resumes instead of restarting. */
-class Checkpoint(ctx: Context, key: String) {
+class Checkpoint(ctx: Context, uri: String) {
 
-    private val file = File(ctx.filesDir, "ckpt_" + key + ".json")
+    private val file = File(ctx.filesDir, "ckpt_" + key(uri) + ".json")
+
+    private fun key(s: String): String =
+        MessageDigest.getInstance("MD5").digest(s.toByteArray())
+            .joinToString("") { "%02x".format(it) }
 
     fun save(ptsUs: Long, frameIndex: Long, framesSwapped: Long) {
         file.writeText(JSONObject().apply {
@@ -1224,8 +1260,7 @@ class Checkpoint(ctx: Context, key: String) {
     }
 
     fun clear() { file.delete() }
-}
-"""
+}"""
 
 FILES["app/src/main/java/ai/venice/faceswap/pipeline/AudioCopier.kt"] = """package ai.venice.faceswap.pipeline
 
@@ -1710,7 +1745,7 @@ class RenderService : Service() {
             }
 
             val renderer = VideoRenderer(this@RenderService, this, pool, req,
-                Checkpoint(this@RenderService, videoUri.hashCode().toString()))
+                Checkpoint(this@RenderService, videoUri.toString()))
             try {
                 val done = renderer.render(out) { p -> publishProgress(p) }
                 val published = publishToGallery(done)
@@ -1993,27 +2028,53 @@ class MainActivity : ComponentActivity() {
 """
 
 FILES["tools/download_models.py"] = """#!/usr/bin/env python3
-import os, zipfile, shutil, urllib.request
+import os, sys, zipfile, shutil, urllib.request
 
 OUT = os.path.join("app", "src", "main", "assets", "models")
 os.makedirs(OUT, exist_ok=True)
+WANT = {"det_10g.onnx", "w600k_r50.onnx"}
+
 
 def get(url, dest):
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
-        print("skip", dest); return
+        print("skip", dest)
+        return
     print("downloading", url)
     urllib.request.urlretrieve(url, dest)
+
+
+def have_all_wanted():
+    for n in WANT:
+        p = os.path.join(OUT, n)
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            return False
+    return True
+
 
 get("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task",
     os.path.join(OUT, "face_landmarker.task"))
 
-zip_path = "tools/buffalo_l.zip"
-get("https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip", zip_path)
-with zipfile.ZipFile(zip_path) as z:
-    for name in ("det_10g.onnx", "w600k_r50.onnx"):
-        with z.open("buffalo_l/" + name) as src, open(os.path.join(OUT, name), "wb") as dst:
-            shutil.copyfileobj(src, dst)
+if have_all_wanted():
+    print("skip buffalo_l.zip (both detector files already present)")
+else:
+    zip_path = "tools/buffalo_l.zip"
+    get("https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
+        zip_path)
+    with zipfile.ZipFile(zip_path) as z:
+        got = set()
+        for info in z.infolist():
+            base = os.path.basename(info.filename)
+            if base in WANT and base not in got:
+                with z.open(info) as src, open(os.path.join(OUT, base), "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                got.add(base)
+                print("extracted", base, info.file_size, "bytes")
+        missing = WANT - got
+        if missing:
+            print("missing from archive:", sorted(missing))
+            print("archive contains:", [i.filename for i in z.infolist()])
+            sys.exit(1)
 
 get("https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
     os.path.join(OUT, "inswapper_128.onnx"))
@@ -2021,24 +2082,46 @@ print("done")
 """
 
 FILES["tools/export_gfpgan.py"] = """#!/usr/bin/env python3
-import torch, torch.nn as nn
+import torch
 from gfpgan import GFPGANer
 
-class Wrap(nn.Module):
-    def __init__(self, g):
-        super().__init__()
-        self.g = g
-    def forward(self, x):
-        return self.g(x)
+OUT = "app/src/main/assets/models/gfpgan_1.4.onnx"
+PTH = "experiments/pretrained_models/GFPGANv1.4.pth"
 
-m = Wrap(GFPGANer(model_path="experiments/pretrained_models/GFPGANv1.4.pth",
-                  upscale=1, arch="clean", channel_multiplier=2).gfpgan).eval()
+
+class Wrap(torch.nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, x):
+        out = self.net(x)
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        return out
+
+
+restorer = GFPGANer(model_path=PTH, upscale=1, arch="clean",
+                    channel_multiplier=2, bg_upsampler=None)
+
+net = restorer.gfpgan.eval()
+m = Wrap(net).eval()
+
 dummy = torch.randn(1, 3, 512, 512)
-torch.onnx.export(m, dummy, "app/src/main/assets/models/gfpgan_1.4.onnx",
-                  input_names=["input"], output_names=["output"],
-                  opset_version=17, dynamic_axes={"input": {2: "h", 3: "w"}})
-print("exported")
-"""
+
+with torch.no_grad():
+    y = m(dummy)
+print("dry run ok", tuple(y.shape))
+
+torch.onnx.export(
+    m, dummy, OUT,
+    input_names=["input"],
+    output_names=["output"],
+    opset_version=17,
+    do_constant_folding=True,
+    dynamo=False,
+)
+print("exported", OUT)"""
 
 
 def die(msg):
@@ -2151,6 +2234,11 @@ def fetch_models():
     subprocess.run(["python3", "tools/export_gfpgan.py"], check=True)
 
 
+def read(p):
+    q = Path(p)
+    return q.read_text() if q.is_file() else ""
+
+
 def verify():
     need = ["settings.gradle.kts", "build.gradle.kts", "gradle.properties", ".gitignore",
             "app/build.gradle.kts", "app/proguard-rules.pro",
@@ -2164,19 +2252,28 @@ def verify():
             print("OK  ", f)
         else:
             print("MISS", f); bad += 1
-    man = Path("app/src/main/AndroidManifest.xml").read_text()
+    man = read("app/src/main/AndroidManifest.xml")
     if "dataSync" not in man:
         print("MISS dataSync in manifest"); bad += 1
     if "mediaProcessing" in man:
         print("STALE mediaProcessing in manifest"); bad += 1
     if "FOREGROUND_SERVICE_DATA_SYNC" not in man:
         print("MISS DATA_SYNC permission"); bad += 1
-    svc = Path("app/src/main/java/ai/venice/faceswap/service/RenderService.kt").read_text()
+    svc = read("app/src/main/java/ai/venice/faceswap/service/RenderService.kt")
     if "FOREGROUND_SERVICE_TYPE_DATA_SYNC" not in svc:
         print("MISS DATA_SYNC service constant"); bad += 1
-    ac = Path("app/src/main/java/ai/venice/faceswap/pipeline/AudioCopier.kt").read_text()
+    ac = read("app/src/main/java/ai/venice/faceswap/pipeline/AudioCopier.kt")
     if "prepared?.let { return it }" not in ac:
         print("MISS idempotent prepare()"); bad += 1
+    if not list((Path.home() / "gfpgan-venv").glob(
+            "lib/python*/site-packages/torchvision/transforms/functional_tensor.py")):
+        print("MISS torchvision shim"); bad += 1
+    lm = read("app/src/main/java/ai/venice/faceswap/det/Landmarker.kt")
+    if '"models/" + Models.LANDMARKER' not in lm:
+        print("MISS landmarker asset prefix"); bad += 1
+    sc = read("app/src/main/java/ai/venice/faceswap/det/Scrfd.kt")
+    if "perLoc" not in sc:
+        print("MISS scrfd anchor decode"); bad += 1
     kt = len(list(Path("app/src/main/java").rglob("*.kt")))
     models = len([p for p in Path("app/src/main/assets/models").glob("*")
                   if p.suffix in (".onnx", ".task")])

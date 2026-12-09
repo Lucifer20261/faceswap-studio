@@ -4,6 +4,7 @@ import android.content.Context
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import java.io.File
 import java.nio.FloatBuffer
 
@@ -34,7 +35,8 @@ class OrtRunner private constructor(private val session: OrtSession) : AutoClose
     val inputNames: List<String> = session.inputNames.toList()
     val outputNames: List<String> = session.outputNames.toList()
 
-    fun outputShape(name: String): LongArray? = session.outputInfo[name]?.shape
+    fun outputShape(name: String): LongArray? =
+        (session.outputInfo[name]?.info as? TensorInfo)?.shape
 
     fun run(inputs: Map<String, OnnxTensor>): OrtSession.Result = session.run(inputs)
 

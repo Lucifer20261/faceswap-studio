@@ -13,7 +13,8 @@ import java.util.concurrent.CountDownLatch
 /**
  * Stream-copies the source audio into the muxer without re-encoding.
  * The thread is created in start() and blocks on a gate until the muxer has
- * started, so track order and start timing are deterministic.
+ * started, so track order and start timing are deterministic. prepare() is
+ * idempotent: the format is read once and cached.
  */
 class AudioCopier(
     private val ctx: Context,
@@ -21,19 +22,22 @@ class AudioCopier(
     private val track: Int
 ) {
     private var extractor: MediaExtractor? = null
+    private var prepared: MediaFormat? = null
     private lateinit var format: MediaFormat
     private val gate = CountDownLatch(1)
     private var worker: Thread? = null
     var failure: Throwable? = null
         private set
 
-    /** Opens the extractor and reads the format. Call before muxer.start(). */
+    /** Opens the extractor once and caches the format. Safe to call repeatedly. */
     fun prepare(): MediaFormat {
+        prepared?.let { return it }
         val e = MediaExtractor()
         e.setDataSource(ctx, uri, null)
         e.selectTrack(track)
         format = e.getTrackFormat(track)
         extractor = e
+        prepared = format
         return format
     }
 
@@ -68,5 +72,6 @@ class AudioCopier(
     fun close() {
         runCatching { extractor?.release() }
         extractor = null
+        prepared = null
     }
 }

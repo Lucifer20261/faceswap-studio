@@ -7,3 +7,5 @@ app/src/main/assets/models/*.task
 !app/src/main/assets/models/.gitkeep
 experiments/
 tools/*.zip
+
+gfpgan/weights/*.pth
