@@ -1,0 +1,3 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class com.google.mediapipe.** { *; }
+-dontwarn ai.onnxruntime.**

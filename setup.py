@@ -117,7 +117,7 @@ FILES["app/src/main/AndroidManifest.xml"] = """<?xml version="1.0" encoding="utf
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -140,7 +140,7 @@ FILES["app/src/main/AndroidManifest.xml"] = """<?xml version="1.0" encoding="utf
         <service
             android:name=".service.RenderService"
             android:exported="false"
-            android:foregroundServiceType="mediaProcessing" />
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>
 """
@@ -1678,7 +1678,7 @@ class RenderService : Service() {
         nm.createNotificationChannel(NotificationChannel(CH, "Rendering", NotificationManager.IMPORTANCE_LOW))
         val notif = build("Preparing models", 0)
         if (Build.VERSION.SDK_INT >= 34)
-            startForeground(ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
+            startForeground(ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else startForeground(ID, notif)
 
         wake = (getSystemService(POWER_SERVICE) as PowerManager)
